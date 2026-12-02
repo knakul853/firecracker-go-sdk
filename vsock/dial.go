@@ -112,6 +112,12 @@ func Dial(path string, port uint32, opts ...DialOption) (net.Conn, error) {
 }
 
 func dial(ctx context.Context, udsPath string, port uint32, c config) (net.Conn, error) {
+	if c.RetryTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.RetryTimeout)
+		defer cancel()
+	}
+
 	ticker := time.NewTicker(c.RetryInterval)
 	defer ticker.Stop()
 
@@ -119,16 +125,21 @@ func dial(ctx context.Context, udsPath string, port uint32, c config) (net.Conn,
 
 	tickerCh := ticker.C
 	var attemptCount int
+	var lastErr error
 	for {
 		attemptCount++
 		logger := logger.WithField("attempt", attemptCount)
 
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			if lastErr == nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("vsock dial gave up after %d attempts: %w (last error: %w)", attemptCount-1, ctx.Err(), lastErr)
 		case <-tickerCh:
 			conn, err := tryConnect(logger, udsPath, port, c)
 			if isTemporaryNetErr(err) {
+				lastErr = err
 				err = fmt.Errorf("temporary vsock dial failure: %w", err)
 				logger.WithError(err).Debug()
 				continue
@@ -187,9 +198,10 @@ func tryConnect(logger *logrus.Entry, udsPath string, port uint32, c config) (ne
 	// The line would be "OK <assigned_hostside_port>\n", but we don't use the hostside port here.
 	// https://github.com/firecracker-microvm/firecracker/blob/main/docs/vsock.md#host-initiated-connections
 	if !strings.HasPrefix(line, "OK ") {
-		return nil, ackError{
+		err = ackError{
 			cause: fmt.Errorf(`expected to read "OK <port>", but instead read %q`, line),
 		}
+		return nil, err
 	}
 	return conn, nil
 }
